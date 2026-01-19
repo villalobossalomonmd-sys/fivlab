@@ -1,0 +1,152 @@
+%%writefile fiv_monitor_app.py
+import streamlit as st
+import pandas as pd
+import altair as alt
+from fpdf import FPDF
+from datetime import datetime
+
+# --- FUNCIÓN PARA GENERAR EL PDF ---
+def generar_pdf(datos_hoy, maduros, e2, p4, endo, dia):
+    pdf = FPDF()
+    pdf.add_page()
+
+    # Encabezado estilo clínico
+    pdf.set_font("Arial", 'B', 16)
+    pdf.cell(0, 10, "REPORTE DE SEGUIMIENTO FOLICULAR (FIV)", ln=True, align='C')
+    pdf.set_font("Arial", '', 10)
+    pdf.cell(0, 10, f"Ubicación: Veracruz, Ver. | Fecha: {datetime.now().strftime('%d/%m/%Y')}", ln=True, align='C')
+    pdf.ln(10)
+
+    # Resumen Ejecutivo
+    pdf.set_font("Arial", 'B', 12)
+    pdf.cell(0, 10, f"Resumen Clínico - Día {dia} de Estimulación", ln=True)
+    pdf.set_font("Arial", '', 11)
+    pdf.cell(0, 8, f"- Folículos Maduros (>=18mm): {maduros}", ln=True)
+    pdf.cell(0, 8, f"- Estradiol (E2): {e2:,.0f} pg/mL", ln=True)
+    pdf.cell(0, 8, f"- Progesterona (P4): {p4:.2f} ng/mL", ln=True)
+    pdf.cell(0, 8, f"- Grosor Endometrial: {endo:.1f} mm", ln=True)
+    pdf.ln(5)
+
+    # Tabla de Folículos detectados hoy
+    pdf.set_font("Arial", 'B', 12)
+    pdf.cell(0, 10, "Detalle de Cohorte Folicular:", ln=True)
+    pdf.set_font("Arial", 'B', 10)
+    pdf.cell(60, 8, "Localización", 1)
+    pdf.cell(60, 8, "Tamaño (mm)", 1)
+    pdf.ln()
+
+    pdf.set_font("Arial", '', 10)
+    foliculos = datos_hoy[datos_hoy['tipo'] == 'Folículo']
+    for _, fila in foliculos.iterrows():
+        pdf.cell(60, 8, str(fila['categoría']), 1)
+        pdf.cell(60, 8, f"{fila['valor']} mm", 1)
+        pdf.ln()
+
+    # Espacio para firma médica
+    pdf.ln(20)
+    pdf.cell(0, 10, "__________________________", ln=True, align='R')
+    pdf.cell(0, 10, "Firma del Especialista", ln=True, align='R')
+
+    return pdf.output(dest='S').encode('latin-1')
+
+# --- INTERFAZ STREAMLIT ---
+st.set_page_config(layout="wide")
+st.title("Monitor de Seguimiento Folicular (FIV)")
+
+uploaded_file = st.sidebar.file_uploader("Sube tu archivo Excel o CSV", type=["xlsx", "xls", "csv"])
+
+if uploaded_file:
+    # Determine file type and load data
+    try:
+        if uploaded_file.name.endswith('.csv'):
+            df = pd.read_csv(uploaded_file)
+        else:
+            df = pd.read_excel(uploaded_file)
+
+        # Standardize column names
+        df.columns = df.columns.str.strip().str.replace(' ', '_').str.lower()
+
+        # Ensure required columns exist
+        required_columns = ['tipo', 'categoría', 'valor', 'fecha']
+        if not all(col in df.columns for col in required_columns):
+            st.error(f"El archivo debe contener las columnas: {', '.join(required_columns)}")
+            st.stop()
+
+        df['fecha'] = pd.to_datetime(df['fecha'])
+        df = df.sort_values('fecha')
+
+        fechas = df['fecha'].dt.strftime('%Y-%m-%d').unique()
+        selected_date_str = st.sidebar.selectbox("Selecciona una fecha", fechas, index=len(fechas) - 1)
+        selected_date = pd.to_datetime(selected_date_str)
+
+        datos_hoy = df[df['fecha'] == selected_date].copy()
+
+        # Cálculos para el reporte
+        maduros = datos_hoy[(datos_hoy['tipo'] == 'Folículo') & (datos_hoy['valor'] >= 18)].shape[0]
+        e2_hoy = datos_hoy[datos_hoy['tipo'] == 'E2']['valor'].iloc[0] if not datos_hoy[datos_hoy['tipo'] == 'E2'].empty else 0
+        p4_hoy = datos_hoy[datos_hoy['tipo'] == 'P4']['valor'].iloc[0] if not datos_hoy[datos_hoy['tipo'] == 'P4'].empty else 0
+        endo_hoy = datos_hoy[datos_hoy['tipo'] == 'Endometrio']['valor'].iloc[0] if not datos_hoy[datos_hoy['tipo'] == 'Endometrio'].empty else 0
+
+        # Calculate 'ultimo_dia' based on the first recorded date for 'Folículo' type
+        first_follicle_date = df[df['tipo'] == 'Folículo']['fecha'].min()
+        ultimo_dia = (selected_date - first_follicle_date).days + 1
+        if ultimo_dia < 0: # Handle cases where selected_date is before first follicle date
+            ultimo_dia = 1
+
+        st.subheader(f"Reporte del día {ultimo_dia} de estimulación - {selected_date.strftime('%d/%m/%Y')}")
+
+        col1, col2, col3, col4 = st.columns(4)
+        col1.metric("Folículos Maduros (≥18mm)", maduros)
+        col2.metric("Estradiol (E2)", f"{e2_hoy:,.0f} pg/mL")
+        col3.metric("Progesterona (P4)", f"{p4_hoy:.2f} ng/mL")
+        col4.metric("Endometrio", f"{endo_hoy:.1f} mm")
+
+        # Gráfico de evolución folicular
+        st.subheader("Evolución Folicular (Folículos ≥ 10mm)")
+        foliculos_evolucion = df[(df['tipo'] == 'Folículo') & (df['valor'] >= 10)]
+        if not foliculos_evolucion.empty:
+            chart_data = foliculos_evolucion.groupby(['fecha', 'categoría'])['valor'].mean().reset_index()
+            chart = alt.Chart(chart_data).mark_line(point=True).encode(
+                x=alt.X('fecha', type='temporal', title='Fecha'),
+                y=alt.Y('valor', type='quantitative', title='Tamaño (mm)'),
+                color='categoría',
+                tooltip=['fecha', 'categoría', 'valor']
+            ).properties(
+                title='Tamaño promedio de folículos por categoría a lo largo del tiempo'
+            ).interactive()
+            st.altair_chart(chart, use_container_width=True)
+        else:
+            st.info("No hay datos de folículos ≥ 10mm para mostrar la evolución.")
+
+        # Gráfico de hormonas
+        st.subheader("Evolución Hormonal (E2 y P4)")
+        hormonas_evolucion = df[(df['tipo'].isin(['E2', 'P4']))]
+        if not hormonas_evolucion.empty:
+            chart_hormonas = alt.Chart(hormonas_evolucion).mark_line(point=True).encode(
+                x=alt.X('fecha', type='temporal', title='Fecha'),
+                y=alt.Y('valor', type='quantitative', title='Valor'),
+                color='tipo',
+                tooltip=['fecha', 'tipo', 'valor']
+            ).properties(
+                title='Evolución de niveles hormonales (E2 y P4)'
+            ).interactive()
+            st.altair_chart(chart_hormonas, use_container_width=True)
+        else:
+            st.info("No hay datos de hormonas para mostrar la evolución.")
+
+        st.sidebar.markdown("---")
+        st.sidebar.subheader("Acciones")
+
+        # Preparamos el PDF solo si hay datos
+        pdf_bytes = generar_pdf(datos_hoy, maduros, e2_hoy, p4_hoy, endo_hoy, ultimo_dia)
+
+        st.sidebar.download_button(
+            label="📄 Descargar Reporte PDF",
+            data=pdf_bytes,
+            file_name=f"Reporte_FIV_Dia_{ultimo_dia}.pdf",
+            mime="application/pdf"
+        )
+
+    except Exception as e:
+        st.error(f"Error al procesar el archivo: {e}")
+        st.info("Asegúrate de que el archivo tenga el formato correcto y las columnas esperadas.")
